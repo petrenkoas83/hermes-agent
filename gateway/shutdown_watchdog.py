@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import errno
 import faulthandler
+import itertools
 import json
 import logging
 import os
@@ -20,11 +21,13 @@ import sys
 import tempfile
 import threading
 import time
-import traceback
 from datetime import datetime, timezone, UTC
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterator, Optional
 
+# Top-level, not lazy: at fire time the host may be thrashing, and a first import reads disk.
+from gateway.lifecycle_ledger import sample_memory, sample_oom_kills, sample_pressure_stall
+from gateway.memory_status import PRESSURE_CRITICAL, _mb, classify_pressure
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
 from hermes_constants import get_hermes_home, get_process_hermes_home
 from utils import atomic_json_write
@@ -44,12 +47,25 @@ DEFAULT_LOOP_WATCHDOG_TIMEOUT_S = 10.0
 # the loop it monitors) is fixed at the root by the off-loop heartbeat write + two-witness probe (#90502),
 # so the default stays tight for genuine wedges.
 DEFAULT_LOOP_WATCHDOG_MAX_STRIKES = 3
+# Liveness-kill forensics (log lines, memory sample, dump, stamp, log drain) run in a worker the kill
+# waits on for at most _FIRE_FORENSICS_BUDGET_S; inside it the memory sample gets at most
+# _FIRE_SAMPLE_BUDGET_S so a stalled procfs read still leaves time for the dump and stamp (#148527).
+_FIRE_FORENSICS_BUDGET_S = 5.0
+_FIRE_SAMPLE_BUDGET_S = 2.0
+_DECISION_LOCK_S = 0.1  # commit-vs-stand-down lock: held only for a flag check
+# Bound on the pre-``os._exit`` drain of the async file-log queue (both watchdogs).
+_LOG_DRAIN_S = 1.0
+# Thread and frame counts for the Python-rendered stacks, the same counts faulthandler's file copy
+# stops at: the stderr copy then grows with these caps, not with how many threads the gateway runs.
+_STDERR_STACK_THREADS = 100
+_STDERR_STACK_FRAMES = 100
 _HEARTBEAT_RELATIVE = ("state", "gateway.heartbeat")
 _WATCHDOG_DUMP_RELATIVE = ("logs", "gateway-shutdown-watchdog.log")
 # A filesystem that cannot host an AF_UNIX node answers these at bind time: a VirtualBox shared
 # folder (vboxsf) refuses with EPERM, Docker Desktop's virtiofs with EOPNOTSUPP. They mean "this
 # filesystem cannot host a socket", not "the gateway has no witness", so the next runtime candidate
 # is tried. Not EADDRINUSE: a live sibling must keep failing loudly.
+# LOCAL PATCH (fork, v1.0.6-pN): see docs/21-state-db-local-disk.md.
 _LOOP_TICK_UNSUPPORTED_ERRNOS = frozenset(
     {errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.ENOTSUP})
 
@@ -138,21 +154,10 @@ def start_loop_liveness_watchdog(
                 continue
             if stop_event.is_set():
                 return
-            with contextlib.suppress(Exception):
-                logger.critical(
-                    "Gateway event loop missed %d consecutive liveness probes; dumping all thread "
-                    "stacks and exiting with code %d so the service supervisor can restart it.",
-                    strikes, exit_code)
-            # File + stderr: a console-less launcher (Windows .vbs login item) discards stderr, so a
-            # liveness death used to leave no stack anywhere (#120356, #91097).
-            _write_watchdog_dump(
-                get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
-                snapshot={"strikes": strikes, "probe_interval_s": probe_interval},
-                event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
-            if stop_event.is_set():
-                return
-            _mark_exited_quietly(exit_code, "loop_liveness_watchdog")
-            _hard_exit(exit_code)
+            if _run_liveness_forensics(stop_event, strikes=strikes, exit_code=exit_code,
+                                       probe_interval=probe_interval, probe_timeout=probe_timeout,
+                                       loop_thread_id=loop_thread_id):
+                _hard_exit(exit_code)
     thread = threading.Thread(target=_watchdog, daemon=True, name="gateway-loop-liveness-watchdog")
     try:
         thread.start()
@@ -162,16 +167,120 @@ def start_loop_liveness_watchdog(
     return _LoopLivenessWatchdogHandle(stop_event, thread)
 
 
+def _run_liveness_forensics(stop_event: threading.Event, *, strikes: int, exit_code: int,
+                            probe_interval: float, probe_timeout: float,
+                            loop_thread_id: Optional[int] = None) -> bool:
+    """Log, sample, dump, stamp and drain in one daemon worker the kill waits on for at most
+    ``_FIRE_FORENSICS_BUDGET_S``, so a Python-level stall (wedged log handler, stalled disk) costs
+    the forensics, not the exit (#148527).  Returns False when a ``stop()`` won the race against
+    the worker's commit point (the caller stands down); True otherwise, including when the worker
+    stalled or could not start and no ``stop()`` arrived.  Never raises."""
+    decided = threading.Lock()  # commit vs stand-down: exactly one wins; no I/O while held
+    committed = False
+
+    def work() -> None:
+        nonlocal committed
+        with contextlib.suppress(Exception):
+            logger.critical(
+                "Gateway event loop missed %d consecutive liveness probes; dumping all thread "
+                "stacks and exiting with code %d so the service supervisor can restart it.",
+                strikes, exit_code)
+        memory = _sample_fire_memory()  # bounded, never raises; {} when sampling failed or stalled
+        # File + stderr: a console-less launcher (Windows .vbs login item) discards stderr, so a
+        # liveness death used to leave no stack anywhere (#120356, #91097).
+        _write_watchdog_dump(
+            get_shutdown_watchdog_dump_path(), delay_s=probe_timeout * strikes,
+            snapshot={"strikes": strikes, "probe_interval_s": probe_interval, **memory},
+            event="loop_liveness_watchdog_fired", loop_thread_id=loop_thread_id)
+        with decided:
+            if stop_event.is_set():  # the last stand-down point
+                return
+            committed = True  # from here the kill happens
+        # Stamp before the drain: the stamp is what the next boot reads, the drain only flushes logs.
+        _mark_exited_quietly(exit_code, "loop_liveness_watchdog",
+                             host_memory_pressure=memory.get("host_memory_pressure"))
+        _drain_log_queue_quietly()
+
+    # A worker that cannot even be built still leaves the exit to the decision below.
+    _run_bounded_worker(work, "gateway-liveness-forensics", _FIRE_FORENSICS_BUDGET_S)
+    # Bounded: a worker descheduled inside the critical section must not hold up the kill.  When
+    # the decision can't be taken, exit; standing down needs the lock, so the worker can't stamp
+    # a process that keeps running.
+    if not decided.acquire(timeout=_DECISION_LOCK_S):
+        return True
+    try:
+        return committed or not stop_event.is_set()
+    finally:
+        decided.release()
+
+
+def _sample_fire_memory() -> dict[str, Any]:
+    """Run :func:`_liveness_memory_snapshot` in a short-lived daemon worker and wait at most
+    ``_FIRE_SAMPLE_BUDGET_S``; return whatever snapshot it published by then (``{}`` if none), so
+    the kill proceeds even when procfs or a log handler stalls.  Never raises."""
+    out: dict[str, Any] = {}
+    _run_bounded_worker(lambda: _liveness_memory_snapshot(out), "gateway-liveness-memory-sample",
+                        _FIRE_SAMPLE_BUDGET_S)
+    return dict(out.get("snapshot") or {})
+
+
+def _run_bounded_worker(target: Callable[[], None], name: str, timeout: float) -> None:
+    """Run ``target`` in a named daemon thread and wait at most ``timeout`` for it.  Building or
+    starting a thread allocates, so on a starved host either can raise: the caller then goes on
+    without the worker.  No logging: the kill must not wait on a handler.  Never raises."""
+    with contextlib.suppress(MemoryError, RuntimeError):
+        worker = threading.Thread(target=target, daemon=True, name=name)
+        worker.start()
+        worker.join(timeout)
+
+
+def _liveness_memory_snapshot(out: dict[str, Any]) -> None:
+    """Publish fresh host-memory evidence ``{mem, psi, host_memory_pressure}`` as
+    ``out["snapshot"]``, then, at critical pressure only, log one ERROR line saying a restart may
+    not help.  Sampled in the watchdog's worker from procfs, not read from the heartbeat, which the
+    wedged loop has left stale by at least the strike window.  The line prints the gateway's own
+    RSS because the gateway itself may be the hog.  Never raises (#148527)."""
+    try:
+        mem = sample_memory()
+        psi = sample_pressure_stall()
+        pressure = classify_pressure(mem.get("mem_available_kib"), mem.get("mem_total_kib"))
+        out["snapshot"] = {"mem": mem, "psi": psi, "host_memory_pressure": pressure}
+        if pressure != PRESSURE_CRITICAL:
+            return
+        mib = [_mb(mem.get(key)) for key in ("mem_available_kib", "mem_total_kib", "rss_kib")]
+        logger.error(  # ERROR, not CRITICAL: the kill itself is the one CRITICAL line
+            "Host memory pressure is critical at the liveness-watchdog kill (MemAvailable %s MiB "
+            "of %s MiB, gateway RSS %s MiB, PSI memory full avg10=%s): a restart frees only the "
+            "gateway's own memory; if other processes hold the rest, the next gateway will be "
+            "starved the same way.",
+            *("n/a" if value is None else value for value in mib),
+            psi.get("memory", {}).get("full_avg10", "n/a"))
+    except Exception:
+        with contextlib.suppress(Exception):
+            logger.debug("Fire-time memory snapshot failed", exc_info=True)
+
+
+def _drain_log_queue_quietly() -> None:
+    """Bounded flush of the async file-log queue so queued lines land before ``os._exit`` skips
+    atexit.  Never raises."""
+    with contextlib.suppress(Exception):
+        from hermes_logging import drain_log_queue
+        drain_log_queue(timeout=_LOG_DRAIN_S)
+
+
 def _hard_exit(exit_code: int) -> None:
     """``os._exit`` skips every cleanup: SIGKILL in-flight foreground commands first, they run in their
     own process group and would outlive the gateway, reparented to init."""
-    with contextlib.suppress(Exception):
-        from tools.environments.base import kill_live_foreground_processes
-        kill_live_foreground_processes(now=True)
+    # Only if already imported: a first import on a thrashing host could stall the kill, and a
+    # process that never imported it has no foreground children to reap.
+    base = sys.modules.get("terminal_backends.environment_foreground")
+    if base is not None:
+        with contextlib.suppress(Exception):
+            base.kill_live_foreground_processes(now=True)
     os._exit(exit_code)
 
 
-def _mark_exited_quietly(exit_code: int, reason: str) -> None:
+def _mark_exited_quietly(exit_code: int, reason: str, *, host_memory_pressure: Optional[str] = None) -> None:
     """Best-effort terminal stamp on BOTH lifecycle records before ``os._exit`` skips teardown:
     the lifecycle ledger (so the next boot names the watchdog, not SIGKILL/OOM) and
     ``gateway_state.json`` (so ``hermes gateway status`` and every other reader of that file stop
@@ -179,7 +288,7 @@ def _mark_exited_quietly(exit_code: int, reason: str) -> None:
     LAST: it is the record housekeeping refreshes, so nothing may overwrite it after we stamp it."""
     with contextlib.suppress(Exception):
         from gateway.lifecycle_ledger import mark_exited
-        mark_exited(exit_code, reason=reason)
+        mark_exited(exit_code, reason=reason, host_memory_pressure=host_memory_pressure)
     with contextlib.suppress(Exception):  # os._exit skips atexit: stamp the exit-metrics marker now
         from hermes_cli.observability.shared_metrics_process import stamp_exit
         stamp_exit("watchdog")
@@ -210,12 +319,12 @@ def loop_tick_socket_candidates(
 ) -> list[Path]:
     """Ordered candidate paths for the loop-tick witness socket, best first.
 
-    The witness must never live on a shared folder: ``bind(2)`` on VirtualBox vboxsf answers
-    ``EPERM`` (#P3), which would silently disarm the loop-scheduling witness. The upstream control
-    socket already relocated for exactly this reason, so the first candidate reuses its private
-    directory formula — ``$XDG_RUNTIME_DIR/hermes-gw-<hash>/`` with the same ``<hash>`` of
-    ``HERMES_HOME`` — and only the leaf differs (``loop-tick.<pid>.sock`` vs ``control.sock``).
-    Then ``tempfile.gettempdir()`` (created ``0700`` by the caller), then ``/tmp``, and the legacy
+    LOCAL PATCH (fork, v1.0.6-pN): the witness must never live on a shared folder: ``bind(2)`` on
+    VirtualBox vboxsf answers ``EPERM``, which would silently disarm the loop-scheduling witness.
+    The first candidate reuses the upstream control-socket private-directory formula —
+    ``$XDG_RUNTIME_DIR/hermes-gw-<hash>/`` with the same ``<hash>`` of ``HERMES_HOME`` — and only
+    the leaf differs (``loop-tick.<pid>.sock`` vs ``control.sock``). Then
+    ``tempfile.gettempdir()`` (created ``0700`` by the caller), then ``/tmp``, and the legacy
     ``<HERMES_HOME>/state/gateway.loop-tick.<pid>.sock`` only as the last resort for hosts with no
     usable runtime directory. Only candidates that fit ``sun_path`` are returned; an empty list
     means AF_UNIX is unusable here and the caller must arm the TCP-loopback witness instead.
@@ -267,12 +376,12 @@ def _published_tick_socket_path(home: Path, pid: int) -> Optional[Path]:
 def get_loop_tick_socket_path(home: Optional[Path] = None, pid: Optional[int] = None) -> Path:
     """Preferred witness path — the first candidate from ``loop_tick_socket_candidates``.
 
-    PID-suffixed so a stale node from a dead process is never mistaken for this gateway's witness.
-    Served by the loop itself (``_tick_socket_handler``), so an answer proves the loop dispatches;
-    the heartbeat cannot (#90502). The producer binds the first candidate its filesystem accepts and
-    the consumer (the ``hermes_cli.gateway`` liveness probe) resolves the same deterministic path,
-    so both sides agree without a pointer file; a pointer would have to live on the shared folder
-    and is therefore not published.
+    LOCAL PATCH (fork, v1.0.6-pN): PID-suffixed so a stale node from a dead process is never
+    mistaken for this gateway's witness. Served by the loop itself (``_tick_socket_handler``), so
+    an answer proves the loop dispatches; the heartbeat cannot (#90502). The producer binds the
+    first candidate its filesystem accepts and the consumer (the ``hermes_cli.gateway`` liveness
+    probe) resolves the same deterministic path, so both sides agree without a pointer file; a
+    pointer would have to live on the shared folder and is therefore not published.
 
     Falls back to the legacy ``<HERMES_HOME>/state/gateway.loop-tick.<pid>.sock`` when no runtime
     candidate fits ``sun_path``.
@@ -318,9 +427,11 @@ def write_loop_heartbeat(
     if start_time is not None:
         payload["start_time"] = float(start_time)
     with contextlib.suppress(Exception):  # after an unclean death this is the last memory record
-        from gateway.lifecycle_ledger import sample_memory
         if mem := sample_memory():
             payload["mem"] = mem
+    with contextlib.suppress(Exception):  # lets the next boot see kernel OOM-kill activity after this life
+        if oom := sample_oom_kills():
+            payload["oom"] = oom
     if extra:
         payload.update(extra)
     try:
@@ -340,7 +451,8 @@ def resolve_shutdown_watchdog_delay(
 def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[dict[str, Any]],
                          event: str = "shutdown_watchdog_fired",
                          loop_thread_id: Optional[int] = None) -> None:
-    """Best-effort faulthandler + metadata dump before hard-exit (file, then stderr).
+    """Best-effort metadata + all-thread stack dump before hard-exit: the file copy via
+    faulthandler, then the stderr copy rendered in Python (``_format_thread_stacks``).
 
     ``loop_thread_id`` names the monitored event loop's thread, whose own stack is written before
     the all-threads dump: that dump does not say which thread runs the loop, which is the first
@@ -368,22 +480,53 @@ def _write_watchdog_dump(dump_path: Path, *, delay_s: float, snapshot: Optional[
         fh.flush()
     with contextlib.suppress(Exception):  # stderr too: journald/launchd get it if disk is wedged
         # The loop section goes to stderr as well: with the disk wedged, journald/launchd keep only
-        # this copy, and its faulthandler dump is capped at 100 threads, newest first.
+        # this copy.
         sys.stderr.write(f"Gateway {event.replace('_', ' ')} after {delay_s:.0f}s "
                          f"(pid={os.getpid()}); dumping all thread stacks.\n" + loop_section)
         sys.stderr.flush()
-        faulthandler.dump_traceback(all_threads=True)
+        # Not faulthandler: it writes with the GIL held, so a full supervisor pipe would freeze
+        # every thread, the deadline that bounds this worker included. Python stream writes
+        # release the GIL while they block (#148853).
+        sys.stderr.write(_format_thread_stacks())
+        sys.stderr.flush()
+
+
+def _format_frame_stack(frame: Any) -> str:
+    """``File "<path>", line N, in <function>`` lines, innermost frame last, for at most
+    ``_STDERR_STACK_FRAMES`` innermost frames. File, line and function only: never frame locals
+    (no token or message text a frame holds), and no source line, since a linecache read of
+    every frame's source is more disk I/O on a host stalled enough to fire the watchdog."""
+    lines = []
+    while frame is not None and len(lines) < _STDERR_STACK_FRAMES:
+        code = frame.f_code
+        lines.append(f'  File "{code.co_filename}", line {frame.f_lineno}, in {code.co_name}\n')
+        frame = frame.f_back
+    return "".join(reversed(lines))
+
+
+def _format_thread_stacks() -> str:
+    """Every thread's stack (``_format_frame_stack``) for the stderr copy, at most
+    ``_STDERR_STACK_THREADS`` threads, like the file copy's faulthandler dump. Never raises."""
+    try:
+        frames = sys._current_frames()
+        names = {thread.ident: thread.name for thread in threading.enumerate()}  # one snapshot
+        out = ["--- Python thread stacks (innermost frame last) ---\n"]
+        for ident, frame in itertools.islice(frames.items(), _STDERR_STACK_THREADS):
+            out.append(f"\nThread {ident:#x} ({names.get(ident)}):\n" + _format_frame_stack(frame))
+        if len(frames) > _STDERR_STACK_THREADS:
+            out.append(f"\n({len(frames) - _STDERR_STACK_THREADS} more threads not shown)\n")
+        return "".join(out)
+    except Exception as exc:  # health: allow BLE001 -- a hard-exit diagnostic path must never raise
+        return f"(thread stacks unavailable: {type(exc).__name__})\n"
 
 
 def _format_loop_thread_section(loop_thread_id: int) -> str:
-    """The monitored loop thread's stack, formatted once for both dump copies. Built from
-    ``sys._current_frames()`` + ``traceback.format_stack``: file, line, function and source line
-    only, never frame locals, so no token or message text a frame holds can reach the dump.
-    ``faulthandler`` cannot be asked for one thread, and its all-threads list stops after 100
-    threads, newest first: the loop thread, started before every worker, is the one it drops."""
+    """The monitored loop thread's stack (``_format_frame_stack``), formatted once for both dump
+    copies. ``faulthandler`` cannot be asked for one thread, and its all-threads list stops after
+    100 threads, newest first: the loop thread, started before every worker, is the one it drops."""
     try:
         frame = sys._current_frames().get(loop_thread_id)
-        stack = ("".join(traceback.format_stack(frame)) if frame is not None
+        stack = (_format_frame_stack(frame) if frame is not None
                  else "(monitored loop thread stack unavailable: thread may have exited)\n")
     except Exception as exc:  # health: allow BLE001 -- a hard-exit diagnostic path must never raise
         stack = f"(monitored loop thread stack unavailable: {type(exc).__name__})\n"
@@ -430,9 +573,7 @@ def arm_shutdown_watchdog(
             from gateway.status import remove_pid_file, release_gateway_runtime_lock
             remove_pid_file()
             release_gateway_runtime_lock()
-        with contextlib.suppress(Exception):
-            from hermes_logging import drain_log_queue
-            drain_log_queue(timeout=1.0)
+        _drain_log_queue_quietly()
         _mark_exited_quietly(exit_code, "shutdown_watchdog")
         _hard_exit(exit_code)
     try:
@@ -440,6 +581,36 @@ def arm_shutdown_watchdog(
     except Exception:
         logger.debug("Failed to arm shutdown watchdog", exc_info=True)
     return done
+
+
+@contextlib.contextmanager
+def disarm_after_teardown(done_event: threading.Event, shutdown_event: Optional[asyncio.Event] = None,
+                          owner: Any = None) -> Iterator[None]:
+    """Disarm the shutdown watchdog only once the teardown it guards has run to completion.
+
+    A teardown that raises, or is cancelled, before ``shutdown_event`` is set leaves the stop as
+    unfinished as one that hangs: nothing releases ``wait_for_shutdown()``, so the process would stay
+    up holding its lock until SIGKILL (#158360). The watchdog stays armed and forces the exit on its
+    leash. Once ``shutdown_event`` is set the caller runs the shutdown tail and exits on its own, as
+    after a completed teardown, so a later raise disarms too. Either ending is logged here, because
+    the watchdog's later stack dump cannot show an exception that has unwound. ``owner`` (the runner)
+    gets ``_stop_guard_entered``, so a caller can tell a failure this guard logged from one before it."""
+    if owner is not None:
+        owner._stop_guard_entered = True
+    try:
+        yield
+    except Exception:
+        if shutdown_event is not None and shutdown_event.is_set():
+            logger.exception("Gateway stop failed after the shutdown began; the shutdown tail still runs")
+            done_event.set()
+        else:
+            logger.exception("Gateway stop failed; the shutdown watchdog stays armed to force the exit")
+        raise
+    except BaseException as exc:
+        logger.warning("Gateway stop interrupted (%s); the shutdown watchdog stays armed to force the exit",
+                       type(exc).__name__)
+        raise
+    done_event.set()
 
 
 async def _tick_socket_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -477,10 +648,10 @@ async def _start_tick_unix_server(
 ) -> tuple[Path, asyncio.AbstractServer]:
     """Bind the loop-tick witness on the first candidate filesystem that accepts a socket.
 
-    A shared folder (vboxsf) answers ``EPERM`` to ``bind(2)`` and Docker Desktop's virtiofs answers
-    ``EOPNOTSUPP``: those mean "this filesystem cannot host a socket", so the next runtime candidate
-    is tried instead of disarming the witness. Any other error is re-raised for the caller's single
-    non-fatal warning. Returns ``(bind_path, server)``."""
+    LOCAL PATCH (fork, v1.0.6-pN): a shared folder (vboxsf) answers ``EPERM`` to ``bind(2)`` and
+    Docker Desktop's virtiofs answers ``EOPNOTSUPP``: those mean "this filesystem cannot host a
+    socket", so the next runtime candidate is tried instead of disarming the witness. Any other
+    error is re-raised for the caller's single non-fatal warning. Returns ``(bind_path, server)``."""
     last_error: Optional[OSError] = None
     for candidate in loop_tick_socket_candidates(home):
         try:
@@ -514,10 +685,11 @@ async def loop_heartbeat_forever(
     loop-scheduling witness (``_tick_socket_handler``, flagged as ``loop_tick_socket``); probes must
     require the witness to agree before classifying WEDGED."""
     interval = _coerce_float(interval_s, DEFAULT_HEARTBEAT_INTERVAL_S, floor=1.0)
-    # The witness exposes only a scheduling ping, not control/auth operations. It lives in the
-    # private runtime directory (never on the shared folder: bind(2) there answers EPERM); the TCP
-    # loopback transport is used only when no AF_UNIX candidate fits sun_path. Consumers already
-    # discover the port in the heartbeat, independent of their TMPDIR.
+    # LOCAL PATCH (fork, v1.0.6-pN): the witness exposes only a scheduling ping, not
+    # control/auth operations. It lives in the private runtime directory (never on the shared
+    # folder: bind(2) there answers EPERM); the TCP loopback transport is used only when no
+    # AF_UNIX candidate fits sun_path. Consumers already discover the port in the heartbeat,
+    # independent of their TMPDIR.
     tick_server = tick_socket_path = tick_tcp_port = None
     try:
         if os.name == "posix" and loop_tick_socket_candidates(home):

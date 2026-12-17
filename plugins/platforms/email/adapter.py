@@ -122,7 +122,7 @@ def _tls_context(verify: bool, host: str) -> ssl.SSLContext:
         return ssl.create_default_context()
     if host not in ("127.0.0.1", "::1", "localhost"):
         logger.warning("TLS verification disabled for non-loopback host %s", host)
-    return ssl._create_unverified_context()
+    return ssl._create_unverified_context()  # noqa: S323 -- explicit per-account verify opt-out (self-signed local bridges); non-loopback use is warned above
 
 
 def _close_imap(imap: imaplib.IMAP4) -> None:
@@ -582,10 +582,9 @@ class EmailAdapter(BasePlatformAdapter):
                     self._seen_uids = set(snapshot)
                     passed = "[Email] IMAP reconnect test passed. Restored %d seen UIDs; messages received during the outage will be processed."
                 else:
-                    # First connect (or no snapshot): pre-populate the seen-UID baseline with
-                    # already-read (SEEN) messages only, so UNSEEN messages that arrived before
-                    # startup are still picked up by the first poll (the fetch searches UNSEEN and
-                    # skips UIDs already in this set).
+                    # LOCAL PATCH (fork, v1.0.6-pN): first connect (or no snapshot): pre-populate
+                    # seen UIDs with already-read (SEEN) messages only, so UNSEEN messages that
+                    # arrived before startup are picked up on the first poll.
                     status, data = imap.uid("search", None, "SEEN")
                     self._seen_uids.update(data[0].split() if status == "OK" and data and data[0] else ())
                     passed = "[Email] IMAP connection test passed. %d existing messages skipped."

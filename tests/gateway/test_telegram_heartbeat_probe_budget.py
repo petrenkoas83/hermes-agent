@@ -41,14 +41,14 @@ MEASURED_BLACKHOLE_CONNECT_SECONDS = 12.0
 
 def _function_source(source: str, name: str) -> str:
     """Source of one method/function, up to the next same-or-less-indented def."""
-    start = re.search(rf"^( *)(?:async )?def {re.escape(name)}\(", source, re.M)
+    start = re.search(rf"^( *)(?:async )?def {re.escape(name)}\(", source, re.MULTILINE)
     assert start, f"function not found: {name}"
     indent = start.group(1)
     # Skip the rest of the signature line: its closing ``) -> T:`` sits at column 0
     # for module-level defs and would end the slice immediately.
     body_start = source.index("\n", start.end()) + 1
     rest = source[body_start:]
-    end = re.search(rf"^{indent}(?:async )?def |^{indent}\S", rest, re.M)
+    end = re.search(rf"^{indent}(?:async )?def |^{indent}\S", rest, re.MULTILINE)
     return rest[: end.start()] if end else rest
 
 
@@ -93,25 +93,23 @@ class TestProbeBudgetArithmetic:
         read_timeout, pool_timeout = _request_timeout_defaults()
         worst_case = walk_budget + read_timeout + pool_timeout
         assert probe_timeout >= worst_case, (
-            "PROBE_TIMEOUT=%ss does not cover one get_me() through the fallback "
-            "walk: %ss connect budget + %ss read + %ss pool = %ss. The probe "
-            "would time out mid-request and restart a healthy poller"
-            % (probe_timeout, walk_budget, read_timeout, pool_timeout, worst_case)
+            f"PROBE_TIMEOUT={probe_timeout}s does not cover one get_me() through the fallback "
+            f"walk: {walk_budget}s connect budget + {read_timeout}s read + {pool_timeout}s pool "
+            f"= {worst_case}s. The probe would time out mid-request and restart a healthy poller"
         )
 
     def test_probe_timeout_covers_measured_blackhole(self):
         probe_timeout, _ = _heartbeat_constants()
         assert probe_timeout > MEASURED_BLACKHOLE_CONNECT_SECONDS, (
-            "PROBE_TIMEOUT=%ss is at or below the measured connect cost to the "
-            "blackholed literal (%ss)"
-            % (probe_timeout, MEASURED_BLACKHOLE_CONNECT_SECONDS)
+            f"PROBE_TIMEOUT={probe_timeout}s is at or below the measured connect cost to the "
+            f"blackholed literal ({MEASURED_BLACKHOLE_CONNECT_SECONDS}s)"
         )
 
     def test_probe_timeout_below_heartbeat_interval(self):
         probe_timeout, interval = _heartbeat_constants()
         assert probe_timeout < interval, (
-            "PROBE_TIMEOUT=%ss must stay below HEARTBEAT_INTERVAL=%ss so "
-            "probes never overlap" % (probe_timeout, interval)
+            f"PROBE_TIMEOUT={probe_timeout}s must stay below HEARTBEAT_INTERVAL={interval}s so "
+            "probes never overlap"
         )
 
     def test_walk_budget_is_bounded_at_all(self):
