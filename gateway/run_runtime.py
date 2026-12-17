@@ -52,7 +52,13 @@ async def _build_profile_authority(runner, name, home, *, register):
         location = store_location(persistence.scope)
         owner = (persistence.scope.profile_dir if location is None
                  else (await asyncio.to_thread(Path(location).resolve)).parent)
-        if owner != home:
+        # LOCAL PATCH (fork, v1.0.6-pN): the vboxsf layout keeps state.db on guest-local ext4,
+        # bind-mounted at HERMES_HOME/db and reached through a symlink
+        # HERMES_HOME/state.db -> db/state.db (docs/21-state-db-local-disk.md), so the resolved
+        # store sits in HERMES_HOME/db rather than in HERMES_HOME itself. Both are inside the
+        # reserved profile's own subtree and nothing outside it is accepted. Keep this fork-only
+        # relaxation when merging the next upstream base.
+        if owner not in (home, Path(home) / 'db'):
             raise RuntimeError(f'session authority database does not belong to the reserved profile {home}')
         registry.add(home, None, name=name)
         # The authority reads and writes through its own reference on its store, held until it retires: the stop
