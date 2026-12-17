@@ -77,7 +77,9 @@ def test_unprivate_socket_falls_back_and_recovers_on_restart(
             )
             assert await server.start()
             try:
-                pointer = home / "gateway.sock.path"
+                # LOCAL PATCH (fork): the pointer is published beside the relocated socket, in a
+                # private directory where chmod 0600 holds (a shared-folder home keeps 0755).
+                pointer = server._bind_path.parent / "gateway.sock.path"
                 target = Path(pointer.read_text(encoding="utf-8-sig"))
                 assert server._bind_path == target and target != direct
                 assert stat.S_IMODE(target.lstat().st_mode) == 0o600

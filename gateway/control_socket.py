@@ -43,7 +43,13 @@ _DEFAULT_CLIENT_TIMEOUT = 2.0
 # removed from inside (#123761). ``_bind_posix`` also raises EOPNOTSUPP itself when the bound socket
 # stays group/other-accessible or a stale socket refuses unlink (EINVAL) (#142743).
 # Not EADDRINUSE: a live sibling must keep failing loudly.
-_SOCKET_UNSUPPORTED_ERRNOS = frozenset({errno.EOPNOTSUPP, errno.ENOTSUP})
+# LOCAL PATCH (fork, v1.0.6-pN): add EPERM/EACCES. VirtualBox's shared folders (vboxsf) answer
+# EPERM to bind(2) on an AF_UNIX node, so our documented HERMES_HOME=/opt/data layout would hit
+# "Gateway control socket failed to start: [Errno 1] Operation not permitted" and the mandatory
+# listener would abort bootstrap. See docs/21-state-db-local-disk.md and the same fix applied
+# to the loop-tick witness (gateway/shutdown_watchdog.py: _LOOP_TICK_UNSUPPORTED_ERRNOS).
+_SOCKET_UNSUPPORTED_ERRNOS = frozenset(
+    {errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.ENOTSUP})
 
 
 def _home_hash(home: Path) -> str:
@@ -130,10 +136,48 @@ def _publish_pointer(pointer_file: Path, bind_path: Path) -> None:
         raise
 
 
+def pointer_path(home: Path, bind_path: Path) -> Path:
+    """Where the pointer naming ``bind_path`` lives.
+
+    LOCAL PATCH (fork, v1.0.6-pN): next to the socket when the socket left ``home`` (the sun_path
+    overflow or the AF_UNIX-hostile-filesystem fallback) — that directory is private and on a
+    filesystem that honours ``0600``, whereas ``home`` may be vboxsf/9p, which keeps a ``0755``
+    mode on a file created 0600 and makes discovery refuse the pointer as
+    ``unsafe_control_pointer``. Otherwise ``home`` itself, as before.
+    """
+    if Path(bind_path).parent != Path(home):
+        return Path(bind_path).parent / _POINTER_FILENAME
+    return Path(home) / _POINTER_FILENAME
+
+
+def _pointer_candidates(home: Path) -> list[Path]:
+    """Pointer locations a client may consult, most specific first.
+
+    LOCAL PATCH (fork, v1.0.6-pN): the relocated socket publishes its pointer beside itself in
+    the private runtime dir / temp root, so discovery tries each of those roots before the
+    legacy in-home pointer (which a shared-folder home keeps at 0755 and discovery refuses).
+    """
+    name = f"hermes-gw-{_home_hash(home)}"
+    roots: list[Path] = []
+    runtime = _private_runtime_dir()
+    if runtime is not None:
+        roots.append(runtime)
+    roots.append(Path(tempfile.gettempdir()))
+    if not _IS_WINDOWS:  # no-tmp: ok — AF_UNIX needs the shortest root, /tmp is the documented one
+        roots.append(Path("/tmp"))
+    candidates = [root / name / _POINTER_FILENAME for root in dict.fromkeys(roots)]
+    candidates.append(Path(home) / _POINTER_FILENAME)
+    return list(dict.fromkeys(candidates))
+
+
 def resolve_server_socket_path(home: Path) -> tuple[Path, Optional[Path]]:
-    """Return ``(bind_path, pointer_file)``; pointer_file is set only for the temp-dir fallback."""
+    """Return ``(bind_path, pointer_file)``; pointer_file is set only for the relocated fallback
+    and names the pointer beside the socket (see :func:`pointer_path`)."""
     direct = Path(home) / _SOCKET_FILENAME
-    return (direct, None) if _fits_sun_path(direct) else (_fallback_socket_path(home), Path(home) / _POINTER_FILENAME)
+    if _fits_sun_path(direct):
+        return direct, None
+    fallback = _fallback_socket_path(home)
+    return fallback, pointer_path(home, fallback)
 
 
 def resolve_client_socket_path(home: Path) -> Optional[Path]:
@@ -151,11 +195,11 @@ def resolve_client_socket_path(home: Path) -> Optional[Path]:
                 with contextlib.suppress(OSError, ValueError):
                     return resolve_private_socket_path(Path(home).resolve())
             return direct
-    with contextlib.suppress(OSError):
-        pointer = Path(home) / _POINTER_FILENAME
-        target = pointer.read_text(encoding="utf-8-sig").strip() if pointer.is_file() else ""
-        if target and Path(target).exists():
-            return Path(target)
+    for pointer in _pointer_candidates(home):  # LOCAL PATCH (fork, v1.0.6-pN): relocated pointer first
+        with contextlib.suppress(OSError):
+            target = pointer.read_text(encoding="utf-8-sig").strip() if pointer.is_file() else ""
+            if target and Path(target).exists():
+                return Path(target)
     return None
 
 
@@ -278,7 +322,8 @@ class GatewayControlServer:
             bind_path = await self._bind_posix(bind_path, pointer_file)
         except OSError as exc:
             # A home that fits sun_path can still refuse the socket (Docker Desktop bind mounts,
-            # #123761): listen on the same private temp-dir socket + pointer an over-long home uses.
+            # #123761; VirtualBox vboxsf answers EPERM): listen on the same private runtime-dir
+            # socket + pointer an over-long home uses.
             if pointer_file is not None or exc.errno not in _SOCKET_UNSUPPORTED_ERRNOS:
                 raise
             if self._server is not None:
@@ -286,17 +331,37 @@ class GatewayControlServer:
                 await self._server.wait_closed()
                 self._server = None
                 self.cleanup_files()
-            logger.warning("Control socket cannot be used in %s (%s); listening in a private temp directory",
+            logger.warning("Control socket cannot be used in %s (%s); listening in a private runtime directory",
                            self._home, exc.strerror or exc)
-            pointer_file = Path(self._home) / _POINTER_FILENAME
-            bind_path = await self._bind_posix(_fallback_socket_path(self._home), pointer_file)
+            bind_path = await self._bind_posix(
+                _fallback_socket_path(self._home), Path(self._home) / _POINTER_FILENAME)
+            pointer_file = pointer_path(self._home, bind_path)
         if pointer_file is not None:
-            _publish_pointer(pointer_file, bind_path)
-            self._pointer_file = pointer_file
-            info = pointer_file.lstat()
-            self._file_identities[pointer_file] = (info.st_dev, info.st_ino)
+            # LOCAL PATCH (fork, v1.0.6-pN): publish the pointer next to the relocated socket.
+            # HERMES_HOME may be a vboxsf/9p mount that keeps a 0755 mode on a file created 0600,
+            # and discovery refuses such a pointer as unsafe_control_pointer; the private runtime
+            # dir honours 0600. Publishing stays best-effort: the listener is the contract, the
+            # pointer is only the discovery hint. A squat-proof relocation puts the socket in an
+            # unpredictable mkdtemp root, so the pointer stays in home where clients look.
+            pointer_file = (Path(self._home) / _POINTER_FILENAME if self._fallback_root is not None
+                            else pointer_path(self._home, bind_path))
+            self._publish_pointer_best_effort(pointer_file, bind_path)
         logger.info("Gateway control socket listening at %s", bind_path)
         return True
+
+    def _publish_pointer_best_effort(self, pointer_file: Path, bind_path: Path) -> None:
+        """Publish the discovery pointer, never letting it veto a working listener.
+
+        LOCAL PATCH (fork, v1.0.6-pN): a working listener is never vetoed by its discovery hint;
+        a failed publish is logged at debug and the server keeps serving."""
+        try:
+            _publish_pointer(pointer_file, bind_path)
+        except OSError as exc:
+            logger.debug("Control socket pointer not published at %s: %s", pointer_file, exc)
+            return
+        self._pointer_file = pointer_file
+        info = pointer_file.lstat()
+        self._file_identities[pointer_file] = (info.st_dev, info.st_ino)
 
     async def _bind_posix(self, bind_path: Path, pointer_file: Optional[Path]) -> Path:
         """Bind the listener at ``bind_path`` (moved to a squat-proof root when its shared-temp

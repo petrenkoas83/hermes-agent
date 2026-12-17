@@ -72,7 +72,9 @@ def test_long_home_uses_pointer_fallback(tmp_path: Path):
     bind, pointer = resolve_server_socket_path(deep)
     assert bind != deep / "gateway.sock"
     assert len(str(bind).encode()) <= 100
-    assert pointer == deep / "gateway.sock.path"
+    # LOCAL PATCH (fork): the relocated socket publishes its pointer beside itself in the private
+    # runtime dir (a shared-folder home keeps 0755 and discovery refuses such a pointer).
+    assert pointer == bind.parent / "gateway.sock.path"
 
 
 def test_client_resolution_prefers_direct_then_pointer(home: Path, tmp_path: Path):
@@ -363,7 +365,8 @@ def test_home_refusing_sockets_listens_on_private_fallback_both_clients_reach(sh
         server = GatewayControlServer(home, verb_handlers={"identify": lambda: {"pid": 11}})
         assert await server.start()
         try:
-            pointer = home / "gateway.sock.path"
+            # LOCAL PATCH (fork): the pointer lives beside the relocated socket (private dir, 0600).
+            pointer = server._bind_path.parent / "gateway.sock.path"
             target = Path(pointer.read_text(encoding="utf-8-sig"))
             assert server._bind_path == target and target.name == "control.sock"
             assert stat.S_IMODE(pointer.lstat().st_mode) == 0o600
@@ -425,6 +428,7 @@ def test_unstatable_socket_in_home_is_replaced_only_when_stale(short_home: Path,
 def test_long_home_end_to_end_via_pointer(tmp_path: Path):
     deep = tmp_path / ("p" * 120) / ".hermes"
     deep.mkdir(parents=True)
+    pointers: list[Path] = []
 
     async def scenario():
         server = GatewayControlServer(
@@ -432,13 +436,17 @@ def test_long_home_end_to_end_via_pointer(tmp_path: Path):
         )
         assert await server.start()
         try:
-            assert (deep / "gateway.sock.path").is_file()
+            # LOCAL PATCH (fork): the pointer is published beside the relocated socket.
+            pointer = server._bind_path.parent / "gateway.sock.path"
+            pointers.append(pointer)
+            assert pointer.is_file()
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(None, lambda: identify_gateway(deep))
         finally:
             await server.stop()
 
     assert _run(scenario()) == {"pid": 9}
+    assert pointers and not pointers[0].exists()
     assert not (deep / "gateway.sock.path").exists()
 
 

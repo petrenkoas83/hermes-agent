@@ -163,7 +163,34 @@ def resolve_private_socket_path(home: Path) -> Path:
 
 
 def _pointer_socket_path(home: Path) -> Path:
-    pointer = home / "gateway.sock.path"
+    """The socket named by the gateway's discovery pointer.
+
+    LOCAL PATCH (fork, v1.0.6-pN): a relocated socket (sun_path overflow, or an AF_UNIX-hostile
+    filesystem such as vboxsf) keeps its pointer beside itself in the private runtime dir, where
+    chmod 0600 holds; an older gateway published it in HERMES_HOME, which a shared folder keeps
+    at 0755 and discovery refuses as ``unsafe_control_pointer``. Walk every candidate, most
+    specific first, so a stale in-home pointer cannot mask the good one beside the socket.
+    """
+    from gateway.control_socket import _pointer_candidates
+    unsafe: DiscoveryError | None = None
+    for pointer in _pointer_candidates(home):
+        if not os.path.lexists(pointer):
+            continue
+        try:
+            return _read_pointer(pointer, home)
+        except DiscoveryError as exc:
+            if exc.reason != "unsafe_control_pointer":
+                raise
+            unsafe = exc
+    if unsafe is not None:
+        raise unsafe
+    # No pointer anywhere: the same "nothing published yet" FileNotFoundError a missing pointer
+    # always raised (callers treat it as missing/starting, not as an unsafe boundary).
+    raise FileNotFoundError(errno.ENOENT, "no control socket or pointer", str(home))
+
+
+def _read_pointer(pointer: Path, home: Path) -> Path:
+    """The socket path named by ``pointer``, after the owner/type/mode checks."""
     # Reject non-regular metadata before a FIFO can wait for a writer.
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # windows-footgun: ok — POSIX socket discovery only
     with os.fdopen(os.open(pointer, flags), "rb") as stream:  # windows-footgun: ok — binary POSIX descriptor
