@@ -994,13 +994,15 @@ class TestReconnectSeenUidsRestore(unittest.TestCase):
 
     tearDown = setUp
 
-    def _run_connect(self, adapter, mailbox_uids, *, is_reconnect):
+    def _run_connect(self, adapter, mailbox_uids, *, is_reconnect, criteria=None):
         import asyncio
 
         mock_imap = MagicMock()
 
         def uid_handler(command, *args):
             if command == "search":
+                if criteria is not None:
+                    criteria.append(args)
                 return ("OK", [mailbox_uids])
             return ("NO", [])
 
@@ -1028,18 +1030,27 @@ class TestReconnectSeenUidsRestore(unittest.TestCase):
         self.assertEqual(second._seen_uids, {b"1", b"2"})
         asyncio.run(second.disconnect())
 
-    def test_first_connect_still_marks_all_seen(self):
+    def test_first_connect_baselines_only_seen_messages(self):
+        """LOCAL PATCH (fork): first connect searches SEEN, not ALL, so UNSEEN mail
+        that arrived before startup still gets picked up by the first poll."""
         adapter = self._make_adapter()
-        self.assertTrue(self._run_connect(adapter, b"7 8 9", is_reconnect=False))
+        criteria = []
+        self.assertTrue(self._run_connect(adapter, b"7 8 9", is_reconnect=False, criteria=criteria))
         self.assertEqual(adapter._seen_uids, {b"7", b"8", b"9"})
+        self.assertEqual(criteria[0], (None, "SEEN"))
+        self.assertNotIn((None, "ALL"), criteria)
         import asyncio
         asyncio.run(adapter.disconnect())
 
-    def test_reconnect_without_snapshot_falls_back_to_mark_all_seen(self):
-        # e.g. gateway restarted: no in-process snapshot exists.
+    def test_reconnect_without_snapshot_falls_back_to_seen_baseline(self):
+        # e.g. gateway restarted: no in-process snapshot exists, so the first connect
+        # baseline (SEEN) applies instead.
         adapter = self._make_adapter()
-        self.assertTrue(self._run_connect(adapter, b"4 5", is_reconnect=True))
+        criteria = []
+        self.assertTrue(self._run_connect(adapter, b"4 5", is_reconnect=True, criteria=criteria))
         self.assertEqual(adapter._seen_uids, {b"4", b"5"})
+        self.assertEqual(criteria[0], (None, "SEEN"))
+        self.assertNotIn((None, "ALL"), criteria)
         import asyncio
         asyncio.run(adapter.disconnect())
 
